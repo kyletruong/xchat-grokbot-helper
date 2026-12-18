@@ -1710,6 +1710,141 @@ class PrepareKeysTest(unittest.TestCase):
         self.assertTrue(out["encoded_message_create_event"])
 
 
+def new_user(user_id: str, key_version: str) -> tuple[chat_xdk.Chat, dict]:
+    """A chat holding fresh keys for this user, and the user's get_users_public_keys entry."""
+    chat = chat_xdk.Chat()
+    keys = chat.generate_keypairs().public_key
+    chat.set_identity(chat_xdk.SetIdentityParams(user_id, key_version))
+    return chat, {
+        "user_id": user_id,
+        "public_key_version": key_version,
+        "public_key": keys.public_key,
+        "signing_public_key": keys.signing_public_key,
+        "identity_public_key_signature": keys.identity_public_key_signature,
+    }
+
+
+def connected_app(owner: dict, client_app_id: str = "555") -> dict:
+    """A connected_apps entry, as get_users_public_keys lists it, for an app this user owns."""
+    names = ("public_key", "public_key_version", "signing_public_key", "identity_public_key_signature")
+    return {"client_app_id": client_app_id, "owner_id": owner["user_id"], **{name: owner[name] for name in names}}
+
+
+def key_change_event(body: dict, sender_id: str = "2222", conversation_id: str = "1111:2222") -> str:
+    """The signed key change event a conversation holds once this add_conversation_keys body is posted."""
+    [action] = body["action_signatures"]
+    signed = action["message_event_signature"]
+    signature = _struct(
+        _text(1, signed["signature"]), _text(2, signed["public_key_version"]), _text(3, signed["signature_version"])
+    )
+    event = _struct(
+        _text(1, _fresh_sequence_id()),
+        _text(2, action["message_id"]),
+        _text(3, sender_id),
+        _text(4, conversation_id),
+        _text(6, "1700000000001"),
+        _field(STRUCT, 7, base64.b64decode(action["encoded_message_event_detail"])),
+        _field(STRUCT, 9, signature),
+    )
+    return base64.b64encode(event).decode()
+
+
+def app_key_copies(body: dict) -> list[tuple[str, str]]:
+    """(app owner id, owner key version) of each connected app copy in an add_conversation_keys body."""
+    return [(key["user_id"], key["public_key_version"]) for key in body.get("connected_app_conversation_keys", [])]
+
+
+class ConnectedAppKeysTest(unittest.TestCase):
+    """User 1111 works through a connected app that user 9000 owns, so each conversation key needs a
+    copy encrypted to 9000."""
+
+    def setUp(self) -> None:
+        self.owner_chat, owner = new_user("9000", "7")
+        self.me = mcp_key(user_id="2222")
+        self.brand = mcp_key(connected_apps=[connected_app(owner)])
+
+    def rotated_thread(self) -> tuple[dict, list[str]]:
+        """A send on the vector thread, whose key has no copy for 9000, and the thread's key changes after it."""
+        sent = session_encrypt(text="hi", signing_keys=[self.me, self.brand])
+        return sent, [VECTORS["key_change_event"], key_change_event(sent["add_conversation_keys"])]
+
+    def test_prepare_keys_adds_a_copy_the_app_owner_can_open(self):
+        public_keys = {"data": [self.me, self.brand]}
+        body = run_cli("--juicebox", "{}", "prepare-keys", pin=PIN,
+                       stdin={"conversation_id": "1111-2222", "public_keys": public_keys})
+
+        self.assertEqual(app_key_copies(body), [("9000", "7")])
+        [copy] = body["connected_app_conversation_keys"]
+        self.assertEqual(
+            self.owner_chat.decrypt_conversation_key(copy["encrypted_conversation_key"]),
+            base64.b64decode(body["_local_conversation_key_b64"]),
+        )
+
+    def test_first_message_body_carries_the_copy(self):
+        out = run_cli("--juicebox", "{}", "session-encrypt", pin=PIN,
+                      stdin={"conversation_id": "1111-2222", "text": "hi",
+                             "prepare": {"public_keys": [self.me, self.brand]}})
+
+        self.assertEqual(app_key_copies(out["add_conversation_keys"]), [("9000", "7")])
+
+    def test_app_that_chat_xdk_skips_is_reported(self):
+        broken = {**self.brand["connected_apps"][0], "client_app_id": "666", "identity_public_key_signature": "AAAA"}
+        public_keys = [self.me, {**self.brand, "connected_apps": [broken]}]
+        skipped = [{"client_app_id": "666", "reason": "invalid key binding signature"}]
+
+        body = run_cli("--juicebox", "{}", "prepare-keys", pin=PIN,
+                       stdin={"conversation_id": "1111-2222", "public_keys": public_keys})
+        out = run_cli("--juicebox", "{}", "session-encrypt", pin=PIN,
+                      stdin={"conversation_id": "1111-2222", "text": "hi", "prepare": {"public_keys": public_keys}})
+
+        self.assertEqual((app_key_copies(body), body["_local_skipped_connected_apps"]), ([], skipped))
+        self.assertEqual((app_key_copies(out["add_conversation_keys"]), out["skipped_connected_apps"]), ([], skipped))
+
+    def test_send_rotates_a_key_the_app_owner_has_no_copy_of(self):
+        sent, key_events = self.rotated_thread()
+
+        self.assertTrue(sent["needs_add_conversation_keys_before_send"])
+        self.assertEqual(app_key_copies(sent["add_conversation_keys"]), [("9000", "7")])
+        read = xchat_lite._decrypt(
+            self.owner_chat,
+            {"conversation_key_events": key_events[1:], "events": [received(sent)], "signing_keys": [self.me]},
+        )
+        self.assertEqual(texts(read), ["", "hi"])
+
+    def test_send_keeps_a_key_every_app_owner_has_a_copy_of(self):
+        rotated, key_events = self.rotated_thread()
+
+        sent = session_encrypt(text="again", signing_keys=[self.me, self.brand], conversation_key_events=key_events)
+
+        self.assertNotIn("add_conversation_keys", sent)
+        self.assertNotIn("needs_add_conversation_keys_before_send", sent)
+        created, _ = xchat_lite._thrift_value(base64.b64decode(sent["encoded_message_create_event"]), 0, STRUCT)
+        self.assertEqual(created[101].decode(), rotated["add_conversation_keys"]["conversation_key_version"])
+
+    def test_send_rotates_a_key_copied_to_an_app_that_was_removed(self):
+        _, key_events = self.rotated_thread()
+
+        sent = session_encrypt(text="bye", signing_keys=[self.me, mcp_key()], conversation_key_events=key_events)
+
+        self.assertTrue(sent["needs_add_conversation_keys_before_send"])
+        self.assertEqual(app_key_copies(sent["add_conversation_keys"]), [])
+
+    def test_send_that_must_rotate_needs_both_users_keys(self):
+        with self.assertRaises(SystemExit) as raised:
+            session_encrypt(text="hi", signing_keys=[self.brand])
+        self.assertIn("get_users_public_keys entries of both users", str(raised.exception))
+
+    def test_image_prepared_under_the_old_key_goes_out_under_the_rotated_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            photo = Path(tmp) / "photo.png"
+            photo.write_bytes(png(640, 480, 5000))
+            entry = {"media_hash_key": "AGgkIbPRTG", "input": str(photo), "conversation_key_version": "1001"}
+            sent = session_encrypt("--out-dir", tmp, text="look", media=[entry], signing_keys=[self.me, self.brand])
+
+        self.assertEqual(app_key_copies(sent["add_conversation_keys"]), [("9000", "7")])
+        self.assertEqual([item["media_hash_key"] for item in sent["media"]], ["AGgkIbPRTG"])
+
+
 class SessionEncryptMediaTest(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
