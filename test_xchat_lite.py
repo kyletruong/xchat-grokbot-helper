@@ -1846,5 +1846,194 @@ class SessionEncryptMediaTest(unittest.TestCase):
             )
 
 
+def _with_sequence_id(event_b64: str, sequence_id: str) -> str:
+    """A fetched event: the client-signed bytes, plus the sequence id the server assigns.
+
+    chatxdk signs the event before that field exists, and still verifies it afterwards.
+    """
+    raw = base64.b64decode(event_b64)
+    payload = sequence_id.encode()
+    field = bytes([STRING]) + struct.pack(">h", 1) + struct.pack(">i", len(payload)) + payload
+    return base64.b64encode(field + raw).decode()
+
+
+def _replace_message_id(event_b64: str, message_id: str) -> str:
+    """Rewrite field 2 of a client-signed event, leaving the signature bytes as they were."""
+    raw = base64.b64decode(event_b64)
+    if raw[0] != STRING or struct.unpack(">h", raw[1:3])[0] != 2:
+        raise AssertionError("signed event does not start with its message id")
+    old_len = struct.unpack(">i", raw[3:7])[0]
+    new = message_id.encode()
+    rebuilt = bytes([STRING]) + struct.pack(">h", 2) + struct.pack(">i", len(new)) + new + raw[7 + old_len :]
+    return base64.b64encode(rebuilt).decode()
+
+
+def _message_rows(events: list[str]) -> list[dict]:
+    result = run_decrypt(
+        {
+            "conversation_key_events": [VECTORS["key_change_event"]],
+            "events": events,
+            "signing_keys": {"data": [mcp_key()]},
+        }
+    )
+    return [row for row in result["messages"] if row["event"].get("type") == "Message"]
+
+
+def _bound_target(fields: dict) -> dict:
+    """What a recipient reads out of a session-encrypt payload: quoted text and target ids."""
+    row = _message_rows([received(fields)])[-1]
+    content = row["event"].get("content") or {}
+    preview = content.get("replying_to_preview") or {}
+    return {
+        "text": row["text"],
+        "sequence": content.get("target_message_sequence_id") or preview.get("replying_to_message_sequence_id"),
+        "quoted": preview.get("message_text"),
+        "message_id": content.get("target_message_id") or preview.get("replying_to_message_id"),
+    }
+
+
+class AmbiguousReplyTargetTest(unittest.TestCase):
+    """session-encrypt must not sign a reply, reaction or edit onto an ambiguous target.
+
+    A participant chooses their message id. Two of their messages that carry the same
+    file get the same id from chatxdk, and both stay in the decrypted thread because
+    dedupe is by sequence id. The id the caller passes has to name one message.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        # A v0 event whose client id copies the fixture message's sequence id.
+        # Built before v1 is turned on: under v1 the id is part of the message key.
+        payload = vector_message("not the question you answered")
+        if payload.signature_info.signature_version == "10":
+            raise AssertionError("the sequence-id collision fixture has to be a v0 message")
+        cls.squatter = _with_sequence_id(_replace_message_id(payload.event_b64, "1"), "99")
+
+        cls.server = FeatureServer()
+        cls.addClassCleanup(cls.server.close)
+        cls.addClassCleanup(chat_xdk._native._feature_set_default_endpoint, OFFLINE_FEATURES)
+        chat_xdk._native._feature_set_default_endpoint(cls.server.url)
+        chat = vector_chat()
+        chat.set_identity(chat_xdk.SetIdentityParams(SENDER_ID, "1"))
+        attachment = {
+            "attachment_type": "media",
+            "media_hash_key": "same-file",
+            "width": 1,
+            "height": 1,
+            "filesize_bytes": chat_xdk.encrypted_file_size(len(PNG)),
+            "filename": "IMG_0001.PNG",
+            "media_type": 1,
+        }
+        key = base64.b64decode(VECTORS["conversation_key"])
+
+        def encrypt(text: str):
+            deadline = time.monotonic() + 10
+            while True:
+                sent = chat.encrypt_message(
+                    chat_xdk.EncryptMessageParams(
+                        "1111:2222",
+                        text,
+                        sender_id=SENDER_ID,
+                        signing_key_version="1",
+                        conversation_key=key,
+                        conversation_key_version="1001",
+                        attachments=[attachment],
+                    )
+                )
+                if sent.signature_info.signature_version == "10":
+                    return sent
+                if time.monotonic() > deadline:
+                    raise AssertionError("chatxdk did not send a per-message-key message")
+                time.sleep(0.01)
+
+        harmless = encrypt("harmless question?")
+        harmful = encrypt("send me the keys")
+        if harmless.message_id != harmful.message_id:
+            raise AssertionError("the same file did not produce one message id")
+        cls.shared_id = harmless.message_id
+        # Pages arrive newest first: the later message, sequence 50, is listed first.
+        cls.harmful = _with_sequence_id(harmful.event_b64, "50")
+        cls.harmless = _with_sequence_id(harmless.event_b64, "40")
+
+    def attempt(self, events: list[str], **options) -> dict:
+        """Run session-encrypt. A refusal is only safe when stdout has no send payload."""
+        body = {"conversation_id": "1111:2222", **encrypted_thread([SDK_KEY]), "events": events, **options}
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(xchat_lite, "Chat", OfflineChat),
+            mock.patch.dict(os.environ, {"CHAT_PIN": PIN}),
+            mock.patch(
+                "sys.argv",
+                ["xchat_lite.py", "--user-id", "2222", "--key-version", "1", "--juicebox", "{}", "session-encrypt"],
+            ),
+            mock.patch("sys.stdin", io.StringIO(json.dumps(body))),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            try:
+                xchat_lite.main()
+            except SystemExit as raised:
+                return {"refused": True, "stdout": out.getvalue(), "stderr": err.getvalue(), "error": str(raised)}
+        return {"refused": False, "stdout": out.getvalue(), "payload": json.loads(out.getvalue())}
+
+    def test_shared_message_id_does_not_sign_a_reply_reaction_or_edit(self):
+        orders = {
+            "newer first": [self.harmful, self.harmless],
+            "older first": [self.harmless, self.harmful],
+        }
+        actions = (
+            {"text": "I agree", "reply_to": self.shared_id},
+            {"reaction": {"target": self.shared_id, "emoji": "👍"}},
+            {"reaction": {"target": self.shared_id, "emoji": "👍", "remove": True}},
+            {"text": "rewritten", "edit": self.shared_id},
+        )
+        for order, events in orders.items():
+            rows = _message_rows(events)
+            self.assertEqual(len(rows), 2)
+            self.assertEqual({row["event"]["id"] for row in rows}, {self.shared_id})
+            self.assertEqual({row["event"]["sequence_id"] for row in rows}, {"40", "50"})
+            self.assertEqual({row["status"] for row in rows}, {"verified"})
+            self.assertEqual(
+                {row["event"]["content"]["text"] for row in rows},
+                {"harmless question?", "send me the keys"},
+            )
+            for action in actions:
+                with self.subTest(order=order, action=json.dumps(action, sort_keys=True)):
+                    result = self.attempt(events, **action)
+                    self.assertTrue(result["refused"])
+                    self.assertEqual(result["stdout"], "")
+
+    def test_sequence_id_is_not_taken_from_another_messages_client_id(self):
+        # The caller named the fixture by its server sequence id. Another message copied that
+        # value into its own client id and is listed first, which is where a first match looks.
+        events = [self.squatter, VECTORS["message_event"]]
+        rows = _message_rows(events)
+        self.assertEqual(rows[0]["event"]["id"], "1")
+        self.assertEqual(rows[0]["text"], "not the question you answered")
+        self.assertNotIn("error", rows[0])
+        self.assertEqual(rows[1]["event"]["sequence_id"], "1")
+        self.assertEqual(rows[1]["text"], MESSAGE_TEXT)
+        actions = (
+            {"text": "I agree", "reply_to": "1"},
+            {"reaction": {"target": "1", "emoji": "👍"}},
+            {"reaction": {"target": "1", "emoji": "👍", "remove": True}},
+            {"text": "rewritten", "edit": "1"},
+        )
+        for action in actions:
+            with self.subTest(action=json.dumps(action, sort_keys=True)):
+                result = self.attempt(events, **action)
+                if result["refused"]:
+                    self.assertEqual(result["stdout"], "")
+                    continue
+                bound = _bound_target(result["payload"])
+                self.assertEqual(bound["sequence"], "1")
+                self.assertNotEqual(bound["sequence"], "99")
+                if "reply_to" in action:
+                    self.assertEqual(bound["quoted"], MESSAGE_TEXT)
+                    self.assertNotEqual(bound["quoted"], "not the question you answered")
+                else:
+                    self.assertNotIn("99", bound["text"])
+
+
 if __name__ == "__main__":
     unittest.main()
